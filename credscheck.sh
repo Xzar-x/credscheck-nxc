@@ -3,7 +3,7 @@
 # Usage: ./credscheck.sh -t <target> [-u user -p pass] [--protocols smb,ssh] [-o log]
 # Options: -t/--target, -u/--user, -p/--pass, -m/--max-attempts,
 # --delay-min, --delay-max, --protocols, -o/--output, -y/--yes,
-# --timeout, --no-launch, --mask, -h/--help
+# --timeout, --nmap-timeout, --no-launch, --mask, -h/--help
 # Use only on your own infrastructure or with the owner's permission.
 # Primarily intended for HTB labs / your own testing.
 
@@ -30,7 +30,7 @@ fi
 
 target="" user="" pass="" user_set=0 pass_set=0
 max_attempts=15 delay_min=0 delay_max=0.3 protocols_arg="" output_file=""
-auto_yes=0 no_mask=1 no_launch=0 nxc_timeout=45
+auto_yes=0 no_mask=1 no_launch=0 nxc_timeout=45 nmap_timeout=30
 
 help() {
 	cat <<'HELP'
@@ -47,6 +47,7 @@ protocols whose assigned port was found OPEN.
 -o, --output        log file
 -y, --yes           skip confirmation when the limit is exceeded
 --timeout SEC       timeout for a single nxc call in seconds (default 45)
+--nmap-timeout SEC  host timeout for the initial Nmap scan in seconds (default 30)
 -n, --no-launch     don't ask to launch an interactive client at the end
 --mask              mask passwords in the log/terminal (DISABLED by default -
                     passwords are shown in plain text; use this flag before
@@ -120,6 +121,11 @@ while (($#)); do
 		nxc_timeout="$2"
 		shift 2
 		;;
+	--nmap-timeout)
+		need_value "$1" $#
+		nmap_timeout="$2"
+		shift 2
+		;;
 	-y | --yes)
 		auto_yes=1
 		shift
@@ -156,6 +162,11 @@ max_attempts=$((10#$max_attempts))
 	exit 1
 }
 nxc_timeout=$((10#$nxc_timeout))
+[[ "$nmap_timeout" =~ ^[0-9]+$ ]] && ((10#$nmap_timeout >= 5)) || {
+	echo "Error: --nmap-timeout must be a number >= 5." >&2
+	exit 1
+}
+nmap_timeout=$((10#$nmap_timeout))
 valid_num() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
 valid_num "$delay_min" && valid_num "$delay_max" || {
 	echo "Error: delays must be non-negative numbers." >&2
@@ -212,10 +223,12 @@ command -v nmap >/dev/null 2>&1 || {
 	echo "Error: nmap not found in PATH." >&2
 	exit 1
 }
-command -v nxc >/dev/null 2>&1 || {
-	echo "Error: nxc not found in PATH." >&2
+NXC_BIN="$(command -v nxc || command -v netexec || true)"
+[[ -n "$NXC_BIN" ]] || {
+	echo "Error: neither 'nxc' nor 'netexec' found in PATH." >&2
 	exit 1
 }
+NXC_NAME="${NXC_BIN##*/}"
 if [[ -n "$output_file" ]]; then
 	: >"$output_file" 2>/dev/null || {
 		echo "Error: cannot write log file: $output_file" >&2
@@ -239,6 +252,22 @@ _info()  { clog "$C_CYAN"   "[info]  $*"; }
 _warn()  { clog "$C_YELLOW" "[warn]  $*"; }
 _err()   { clog "$C_RED"    "[err]   $*"; }
 _ok()    { clog "$C_GREEN"  "[ok]    $*"; }
+
+# Monotonic-style wall-clock timestamp helper safe under 'set -u' on Bash 4.3/4.4
+# (where $EPOCHREALTIME does not exist) and non-GNU date (where %N prints literal 'N').
+_now() {
+	if [[ -n "${EPOCHREALTIME:-}" ]]; then
+		printf '%s' "$EPOCHREALTIME"
+	else
+		local _d
+		_d="$(date +%s.%N 2>/dev/null || true)"
+		if [[ -n "$_d" && "$_d" != *N* ]]; then
+			printf '%s' "$_d"
+		else
+			date +%s
+		fi
+	fi
+}
 
 # Startup banner — only show on an interactive terminal, never in redirected output/logs.
 show_banner() {
@@ -265,6 +294,9 @@ work_dir=""                         # created via mktemp -d before Phase 1
 scan_tmp=""
 _cleanup_done=0
 _phase2_bg_pid=""
+# Use ASCII unit separator (0x1f) as row/cred field delimiter — safe against any
+# printable content in proto, creds, status or info fields (including '|').
+FS=$'\x1f'
 
 cleanup() {
 	local exit_code=$?
@@ -294,11 +326,17 @@ _info "Nmap is checking TCP ports: $port_list"
 _info "Target: $target"
 scan_tmp="$(mktemp)" || exit 1
 trap cleanup EXIT INT TERM
-nmap -n -Pn -sT -T4 --max-retries 1 --host-timeout 15s --open -p "$port_list" -oG - "$target" >"$scan_tmp" 2>&1
+nmap -n -Pn -sT -T4 --max-retries 1 --host-timeout "${nmap_timeout}s" --open -p "$port_list" -oG - "$target" >"$scan_tmp" 2>&1
 nmap_rc=$?
 if ((nmap_rc != 0)); then
 	printf '%b\n' "${C_RED}[err]   Nmap error (code $nmap_rc):${C_RESET}" >&2
 	cat "$scan_tmp" >&2
+	exit 1
+fi
+if grep -qE 'Status:[[:space:]]*Timeout' "$scan_tmp"; then
+	_err "Nmap timed out after ${nmap_timeout}s scanning $target (Nmap discards partial port results on timeout)."
+	_warn "Re-run with a higher --nmap-timeout (e.g. --nmap-timeout 60) or narrow --protocols."
+	[[ -n "$output_file" ]] && printf 'Target: %s\nScanned ports: %s\nResult: Nmap host timeout (%ss)\n' "$target" "$port_list" "$nmap_timeout" >>"$output_file"
 	exit 1
 fi
 
@@ -349,7 +387,7 @@ protocols=("${active_protocols[@]}")
 # Protocols where anonymous/guest/empty make no protocol-level sense
 # (SSH/WinRM/RDP/WMI require a real account; NFS uses export ACLs and RPC UID/GID rather
 # than password authentication). In blind mode they only get a single availability
-# probe instead of the full list of 5 attempts.
+# probe instead of protocol-specific anonymous/guest/default credentials.
 declare -A blind_minimal=([ssh]=1 [winrm]=1 [rdp]=1 [nfs]=1 [wmi]=1)
 
 # Additional, commonly known default vendor/installer credentials - deliberately
@@ -362,11 +400,13 @@ declare -A extra_defaults=([mssql]="sa:sa sa: sa:Password123 sa:admin")
 if ((user_set)); then
 	mode="Test of supplied credentials"
 else
-	mode="Test anonymous/guest/empty (SSH/WinRM/RDP/NFS/WMI: availability probe only)"
+	mode="Test protocol-specific blind creds (SSH/WinRM/RDP/NFS/WMI: availability probe only)"
 fi
 
 get_creds_for_proto() {
 	local proto="$1"
+	proto_users=()
+	proto_passwords=()
 	if ((user_set)); then
 		proto_users=("$user")
 		proto_passwords=("$pass")
@@ -374,17 +414,62 @@ get_creds_for_proto() {
 		proto_users=("")
 		proto_passwords=("")
 	else
-		proto_users=(anonymous anonymous "" guest guest)
-		proto_passwords=(anonymous "" "" guest "")
-		if [[ -n "${extra_defaults[$proto]:-}" ]]; then
-			local pair u2 p2
-			for pair in ${extra_defaults[$proto]}; do
-				IFS=':' read -r u2 p2 <<<"$pair"
-				proto_users+=("$u2")
-				proto_passwords+=("$p2")
-			done
-		fi
+		case "$proto" in
+		smb)
+			proto_users=("" guest anonymous)
+			proto_passwords=("" "" "")
+			;;
+		ftp)
+			proto_users=(anonymous anonymous)
+			proto_passwords=("" anonymous)
+			;;
+		ldap)
+			proto_users=("" guest)
+			proto_passwords=("" "")
+			;;
+		mssql)
+			if [[ -n "${extra_defaults[$proto]:-}" ]]; then
+				local pair u2 p2
+				for pair in ${extra_defaults[$proto]}; do
+					IFS=':' read -r u2 p2 <<<"$pair"
+					proto_users+=("$u2")
+					proto_passwords+=("$p2")
+				done
+			fi
+			proto_users+=(guest)
+			proto_passwords+=("")
+			;;
+		vnc)
+			proto_users=("")
+			proto_passwords=("")
+			;;
+		*)
+			proto_users=("" guest)
+			proto_passwords=("" "")
+			;;
+		esac
 	fi
+
+	# Defensive deduplication per protocol (VNC ignores username, so deduplicate by password)
+	local -A _seen_cred=()
+	local -a _dedup_u=() _dedup_p=()
+	local _ci _cu _cp _ckey
+	for _ci in "${!proto_users[@]}"; do
+		_cu="${proto_users[$_ci]}"
+		_cp="${proto_passwords[$_ci]}"
+		if [[ "$proto" == "vnc" ]]; then
+			_ckey="vnc${FS}${_cp}"
+		else
+			_ckey="${_cu}${FS}${_cp}"
+		fi
+		if [[ -z "${_seen_cred[$_ckey]:-}" ]]; then
+			_seen_cred["$_ckey"]=1
+			_dedup_u+=("$_cu")
+			_dedup_p+=("$_cp")
+		fi
+	done
+	proto_users=("${_dedup_u[@]}")
+	proto_passwords=("${_dedup_p[@]}")
 }
 
 planned=0
@@ -396,7 +481,13 @@ run_count=$planned
 if ((planned > max_attempts)); then
 	_info "Plan after filtering: $planned nxc calls; limit: $max_attempts."
 	if ((auto_yes == 0)); then
-		read -r -p "Continue with the limit? [y/N]: " confirm
+		if [[ ! -t 0 ]]; then
+			_err "Planned calls ($planned) exceed --max-attempts ($max_attempts) and stdin is not a TTY. Re-run with -y/--yes or increase -m."
+			exit 1
+		fi
+		if ! read -r -p "Continue with the limit? [y/N]: " confirm; then
+			confirm="n"
+		fi
 		[[ "$confirm" =~ ^[Yy] ]] || {
 			echo "Aborted."
 			exit 1
@@ -469,13 +560,17 @@ status_symbol() {
 run_timed() {
 	local out_file="$1" rc_file="$2"
 	shift 2
-	("$@" >"$out_file" 2>&1
-	echo $? >"$rc_file") &
+	(
+		"$@" >"$out_file" 2>&1
+		_cmd_rc=$?
+		echo "$_cmd_rc" >"$rc_file"
+		exit "$_cmd_rc"
+	) &
 	local bg_pid=$! spin='|/-\' i=0 now el ch disp
 	_phase2_bg_pid="$bg_pid"
 	if [[ -t 1 ]]; then
 		while kill -0 "$bg_pid" 2>/dev/null; do
-			now=$EPOCHREALTIME
+			now="${EPOCHREALTIME:-$(_now)}"
 			el=$(awk -v s="$_t_start" -v n="$now" 'BEGIN{printf "%.0f", n-s}')
 			ch="${spin:i++%${#spin}:1}"
 			disp="$creds_display"
@@ -623,6 +718,19 @@ classify_result() {
 		elif grep -qE '\[-\]' <<<"$output"; then
 			_res_status="REJECTED"
 		fi
+	elif [[ "$proto" == "rdp" ]]; then
+		# NetExec rdp emits (Pwn3d!) only after confirmed interactive RDP logon;
+		# plain [+] without (Pwn3d!) means valid creds without RDP logon rights
+		# (rdp_access_denied / Restricted Admin refusal) — keep POSSIBLE SUCCESS.
+		if grep -qiE '\[\+\].*Pwn3d!' <<<"$output"; then
+			_res_status="SUCCESS"
+			_res_info="Pwn3d! (RDP login confirmed)"
+		elif grep -qE '\[\+\]' <<<"$output"; then
+			_res_status="POSSIBLE SUCCESS"
+			_res_info="valid creds (no RDP access / restricted)"
+		elif grep -qE '\[-\]' <<<"$output"; then
+			_res_status="REJECTED"
+		fi
 	elif grep -qiE '\[\+\].*(Pwn3d!|logged in|login successful|authenticated)' <<<"$output"; then
 		_res_status="SUCCESS"
 	elif grep -qE '\[\+\]' <<<"$output"; then
@@ -651,17 +759,20 @@ execute_probe() {
 		fi
 	else
 		# timeout protects against hanging connections (especially HTB VPN / slow network)
-		cmd=(timeout "${nxc_timeout}s" nxc "$proto" "$target" -u "$u" -p "$p")
+		cmd=(timeout "${nxc_timeout}s" "$NXC_BIN" "$proto" "$target" -u "$u" -p "$p")
 	fi
 
 	if ((use_spinner)); then
 		run_timed "$out_file" "$rc_file" "${cmd[@]}"
 	else
+		local _ep_rc
 		"${cmd[@]}" >"$out_file" 2>&1 &
 		_worker_child_pid=$!
 		wait "$_worker_child_pid" 2>/dev/null
-		echo $? >"$rc_file"
+		_ep_rc=$?
+		echo "$_ep_rc" >"$rc_file"
 		_worker_child_pid=""
+		return "$_ep_rc"
 	fi
 }
 
@@ -723,12 +834,17 @@ run_parallel_worker() {
 	((max_calls < limit)) && limit=$max_calls
 
 	local idx u p pm creds_display tmp_out tmp_rc _t_start rc output elapsed masked
-	local meta_file log_file delay skipped_for_proto
+	local meta_file log_file delay skipped_for_proto _wu_key
 	local _res_status _res_info _res_lockout
+	local -A _w_locked=()
 
 	for ((idx = 0; idx < limit; idx++)); do
 		u="${proto_users[$idx]}"
 		p="${proto_passwords[$idx]}"
+		_wu_key="${u:-__EMPTY__}"
+		if [[ -n "${_w_locked[$_wu_key]:-}" ]]; then
+			continue
+		fi
 		# BUG FIX: use explicit [[ -z ]] instead of :- so that a literal
 		# "(empty)" password is not confused with an actual empty string.
 		if ((no_mask)); then
@@ -740,20 +856,25 @@ run_parallel_worker() {
 
 		tmp_out="$worker_dir/.tmp_out"
 		tmp_rc="$worker_dir/.tmp_rc"
-		_t_start=$EPOCHREALTIME
-		execute_probe "$proto" "$u" "$p" "$tmp_out" "$tmp_rc" 0
+		_t_start="${EPOCHREALTIME:-$(_now)}"
+		execute_probe "$proto" "$u" "$p" "$tmp_out" "$tmp_rc" 0 || true
 		output="$(cat "$tmp_out" 2>/dev/null || true)"
 		rc="$(cat "$tmp_rc" 2>/dev/null || echo 1)"
 		rm -f "$tmp_out" "$tmp_rc"
-		elapsed=$(awk -v s="$_t_start" -v e="$EPOCHREALTIME" 'BEGIN{printf "%.1f", e-s}')
+		elapsed=$(awk -v s="$_t_start" -v e="${EPOCHREALTIME:-$(_now)}" 'BEGIN{printf "%.1f", e-s}')
 
 		classify_result "$proto" "$rc" "$output"
 		masked="$(mask_output "$output" "$p" "${proto_passwords[@]}")"
 
 		meta_file="$worker_dir/$(printf '%03d' "$idx").meta"
 		log_file="$worker_dir/$(printf '%03d' "$idx").log"
-		printf '%s%s%s%s%s%s%s%s%s\n' "$idx" "$FS" "$_res_status" "$FS" "$elapsed" "$FS" "$_res_info" "$FS" "$creds_display" >"$meta_file"
+		printf '%s%s%s%s%s%s%s%s%s%s%s\n' \
+			"$idx" "$FS" "$_res_status" "$FS" "$elapsed" "$FS" "$_res_lockout" "$FS" "$_res_info" "$FS" "$creds_display" >"$meta_file"
 		printf '%s' "$masked" >"$log_file"
+
+		if ((_res_lockout == 1)); then
+			_w_locked["$_wu_key"]=1
+		fi
 
 		if ((user_set == 0)) && [[ "$_res_status" == "SUCCESS" ]]; then
 			if ((idx + 1 < total_creds)); then
@@ -775,9 +896,8 @@ run_parallel_worker() {
 
 wait_phase1_with_spinner() {
 	local wroot="$1"
-	shift
 	((${#p1_pids[@]} > 0)) || return 0
-	local spin='|/-\' i=0 t_start=$EPOCHREALTIME now el ch active_list idx pid p
+	local spin='|/-\' i=0 t_start="${EPOCHREALTIME:-$(_now)}" now el ch active_list idx pid p
 	if [[ -t 1 ]]; then
 		while true; do
 			active_list=""
@@ -789,7 +909,7 @@ wait_phase1_with_spinner() {
 				fi
 			done
 			[[ -z "$active_list" ]] && break
-			now=$EPOCHREALTIME
+			now="${EPOCHREALTIME:-$(_now)}"
 			el=$(awk -v s="$t_start" -v n="$now" 'BEGIN{printf "%.0f", n-s}')
 			ch="${spin:i++%${#spin}:1}"
 			printf '\r\033[K%b' "${C_DIM}[phase 1] parallel: ${active_list} ${ch} ${el}s${C_RESET}"
@@ -816,16 +936,40 @@ if [[ -n "$output_file" ]]; then
 fi
 log ""
 
-# Use ASCII unit separator (0x1f) as row field delimiter — safe against any
-# printable content in proto, creds, status or info fields (including '|').
-FS=$'\x1f'
-
 declare -a rows=()
 declare -a raw_protos=()
 declare -a raw_users=()
 declare -a raw_passes=()
 declare -a raw_statuses=()
 declare -a raw_infos=()
+
+# Distributes a call budget fairly across the given protocols in round-robin passes:
+# every active protocol gets at least 1 attempt before any protocol gets a 2nd, etc.
+allocate_budgets() {
+	local rem="$1"
+	shift
+	(( $# > 0 )) || return 0
+	local -a target_protos=("$@")
+	local -A _need=()
+	local p progress
+	for p in "${target_protos[@]}"; do
+		get_creds_for_proto "$p"
+		_need["$p"]=${#proto_users[@]}
+		proto_budget["$p"]=0
+	done
+	while ((rem > 0)); do
+		progress=0
+		for p in "${target_protos[@]}"; do
+			((rem > 0)) || break
+			if ((proto_budget["$p"] < _need["$p"])); then
+				proto_budget["$p"]=$((proto_budget["$p"] + 1))
+				rem=$((rem - 1))
+				progress=1
+			fi
+		done
+		((progress)) || break
+	done
+}
 
 for proto in "${protocols[@]}"; do
 	if is_parallel_proto "$proto"; then
@@ -835,33 +979,7 @@ for proto in "${protocols[@]}"; do
 	fi
 done
 
-_remaining_budget=$run_count
-for proto in "${phase1_protos[@]}"; do
-	get_creds_for_proto "$proto"
-	_need=${#proto_users[@]}
-	if ((_remaining_budget <= 0)); then
-		proto_budget["$proto"]=0
-	elif ((_need <= _remaining_budget)); then
-		proto_budget["$proto"]=$_need
-		_remaining_budget=$((_remaining_budget - _need))
-	else
-		proto_budget["$proto"]=$_remaining_budget
-		_remaining_budget=0
-	fi
-done
-for proto in "${phase2_protos[@]}"; do
-	get_creds_for_proto "$proto"
-	_need=${#proto_users[@]}
-	if ((_remaining_budget <= 0)); then
-		proto_budget["$proto"]=0
-	elif ((_need <= _remaining_budget)); then
-		proto_budget["$proto"]=$_need
-		_remaining_budget=$((_remaining_budget - _need))
-	else
-		proto_budget["$proto"]=$_remaining_budget
-		_remaining_budget=0
-	fi
-done
+allocate_budgets "$run_count" "${protocols[@]}"
 
 work_dir="$(mktemp -d)" || exit 1
 tag_w=${#run_count}
@@ -874,7 +992,7 @@ if ((${#phase1_protos[@]} > 0)); then
 	for proto in "${phase1_protos[@]}"; do
 		_p_budget=${proto_budget[$proto]:-0}
 		((_p_budget > 0)) || continue
-		((${#p1_pids[@]} < MAX_PARALLEL)) || wait_phase1_with_spinner "$work_dir" "${p1_worker_protos[@]}"
+		((${#p1_pids[@]} < MAX_PARALLEL)) || wait_phase1_with_spinner "$work_dir"
 		_wdir="$work_dir/p1_${proto}"
 		mkdir -p "$_wdir"
 		(
@@ -889,7 +1007,7 @@ if ((${#phase1_protos[@]} > 0)); then
 		if [[ ! -t 1 ]]; then
 			log "${C_DIM}[phase 1] parallel workers: ${p1_worker_protos[*]}${C_RESET}"
 		fi
-		wait_phase1_with_spinner "$work_dir" "${p1_worker_protos[@]}"
+		wait_phase1_with_spinner "$work_dir"
 	fi
 
 	for proto in "${phase1_protos[@]}"; do
@@ -898,7 +1016,7 @@ if ((${#phase1_protos[@]} > 0)); then
 		get_creds_for_proto "$proto"
 		for _meta_file in "$_wdir"/[0-9]*.meta; do
 			[[ -f "$_meta_file" ]] || continue
-			IFS="$FS" read -r _w_idx _w_status _w_elapsed _w_info _w_creds <"$_meta_file"
+			IFS="$FS" read -r _w_idx _w_status _w_elapsed _w_lockout _w_info _w_creds <"$_meta_file"
 			attempt=$((attempt + 1))
 			attempt_tag="$(printf '[%0*d/%0*d]' "$tag_w" "$attempt" "$tag_w" "$run_count")"
 			_elapsed_s="${_w_elapsed}s"
@@ -912,6 +1030,11 @@ if ((${#phase1_protos[@]} > 0)); then
 
 			u="${proto_users[$_w_idx]}"
 			p="${proto_passwords[$_w_idx]}"
+			if ((_w_lockout == 1)); then
+				_u_key="${u:-__EMPTY__}"
+				locked_users["$_u_key"]=1
+				_warn "Account lockout detected (STATUS_ACCOUNT_LOCKED_OUT) in Phase 1 ($proto) for user '${u:-<empty>}' — skipping remaining Phase 2 attempts for this user."
+			fi
 			rows+=("${proto}${FS}${_w_creds}${FS}${_w_status}${FS}${_elapsed_s}${FS}${_w_info}")
 			raw_protos+=("$proto")
 			raw_users+=("$u")
@@ -929,11 +1052,18 @@ if ((${#phase1_protos[@]} > 0)); then
 fi
 
 # -- Phase 2: Windows / AD protocols (sequential with lockout detection) ------
-for proto in "${phase2_protos[@]}"; do
+for p2_idx in "${!phase2_protos[@]}"; do
 	((attempt < run_count)) || break
+	proto="${phase2_protos[$p2_idx]}"
+	# Re-allocate remaining global budget across this and remaining Phase 2 protocols so
+	# unused calls from early SUCCESS / lockout skips spill over fairly without starving later protos.
+	allocate_budgets "$((run_count - attempt))" "${phase2_protos[@]:p2_idx}"
+	_p2_budget=${proto_budget[$proto]:-0}
+	((_p2_budget > 0)) || continue
 	get_creds_for_proto "$proto"
+	_p2_calls=0
 	for idx in "${!proto_users[@]}"; do
-		((attempt < run_count)) || break
+		((attempt < run_count && _p2_calls < _p2_budget)) || break
 		u="${proto_users[$idx]}"
 		p="${proto_passwords[$idx]}"
 		_u_key="${u:-__EMPTY__}"
@@ -950,6 +1080,7 @@ for proto in "${phase2_protos[@]}"; do
 			pm="$(mask_pass "$p")"
 		fi
 		attempt=$((attempt + 1))
+		_p2_calls=$((_p2_calls + 1))
 		probe_note=""
 		((user_set == 0)) && [[ -n "${blind_minimal[$proto]:-}" ]] && probe_note=" ${C_DIM}(availability probe)${C_RESET}"
 
@@ -959,14 +1090,14 @@ for proto in "${phase2_protos[@]}"; do
 			log "${C_BOLD}${C_WHITE}${attempt_tag} $proto -- ${creds_display}${probe_note}${C_RESET}"
 		fi
 
-		_t_start=$EPOCHREALTIME
+		_t_start="${EPOCHREALTIME:-$(_now)}"
 		_out_file="$work_dir/p2.out"
 		_rc_file="$work_dir/p2.rc"
-		execute_probe "$proto" "$u" "$p" "$_out_file" "$_rc_file" 1
+		execute_probe "$proto" "$u" "$p" "$_out_file" "$_rc_file" 1 || true
 		output="$(cat "$_out_file" 2>/dev/null || true)"
 		rc="$(cat "$_rc_file" 2>/dev/null || echo 1)"
 		rm -f "$_out_file" "$_rc_file"
-		elapsed=$(awk -v s="$_t_start" -v e="$EPOCHREALTIME" 'BEGIN{printf "%.1f", e-s}')
+		elapsed=$(awk -v s="$_t_start" -v e="${EPOCHREALTIME:-$(_now)}" 'BEGIN{printf "%.1f", e-s}')
 
 		_res_status="UNKNOWN"
 		_res_info=""
@@ -1108,16 +1239,16 @@ done
 [[ -n "${scan_tmp:-}" ]] && rm -f "$scan_tmp" && scan_tmp=""
 [[ -n "${work_dir:-}" ]] && rm -rf "$work_dir" && work_dir=""
 
-if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )); then
+if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )) && [[ -t 0 ]]; then
 	launch_choice="n"
 	if ((${#valid_indices[@]} > 0)); then
 		echo ""
 		_ok "Matching credentials or potential successes detected!"
-		read -r -p "Do you want to launch an external tool and log in to one of the services? [y/N]: " launch_choice
+		read -r -p "Do you want to launch an external tool and log in to one of the services? [y/N]: " launch_choice || launch_choice="n"
 	else
 		echo ""
 		_warn "No confirmed successes in nxc."
-		read -r -p "Do you want to try logging in to one of the checked services anyway (e.g. SSH/SMB/FTP)? [y/N]: " launch_choice
+		read -r -p "Do you want to try logging in to one of the checked services anyway (e.g. SSH/SMB/FTP)? [y/N]: " launch_choice || launch_choice="n"
 	fi
 
 	if [[ "$launch_choice" =~ ^[Yy] ]]; then
@@ -1159,9 +1290,9 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )); then
 			fi
 
 			if ((_show_all_available)); then
-				read -r -p "Enter option number, [a] for all, or Enter to cancel: " choice_idx
+				read -r -p "Enter option number, [a] for all, or Enter to cancel: " choice_idx || { echo ""; break; }
 			else
-				read -r -p "Enter the option number (or press Enter to cancel): " choice_idx
+				read -r -p "Enter the option number (or press Enter to cancel): " choice_idx || { echo ""; break; }
 			fi
 			if [[ "$choice_idx" =~ ^[Aa]$ ]] && ((${#current_choices[@]} < ${#non_rejected_indices[@]})); then
 				current_choices=("${non_rejected_indices[@]}")
@@ -1249,7 +1380,7 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )); then
 
 					echo ""
 					_info "To enter an interactive SMB session, enter the share name (e.g. Devs, C\$, Users):"
-					read -r -p "Share name (or Enter to finish): " smb_share
+					read -r -p "Share name (or Enter to finish): " smb_share || smb_share=""
 					smb_share="${smb_share#/}"
 					smb_share="${smb_share#\\}"
 					if [[ -n "$smb_share" ]]; then
@@ -1392,42 +1523,52 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )); then
 								printf "  [%d] %s\n" "$((s_i + 1))" "${nfs_shares[$s_i]}"
 							done
 							echo ""
-							read -r -p "Enter export number to mount and explore (or press Enter to cancel): " nfs_choice
+							read -r -p "Enter export number to mount and explore (or press Enter to cancel): " nfs_choice || nfs_choice=""
 							if [[ "$nfs_choice" =~ ^[0-9]+$ ]] && ((nfs_choice >= 1 && nfs_choice <= ${#nfs_shares[@]})); then
 								sel_share="${nfs_shares[$((nfs_choice - 1))]}"
 								echo ""
-								read -r -p "Local mount directory [/mnt]: " mount_dir
-								mount_dir="${mount_dir:-/mnt}"
-								if [[ ! -d "$mount_dir" ]]; then
-									_info "Directory '$mount_dir' does not exist. Creating with sudo..."
-									sudo mkdir -p "$mount_dir"
+								if ! read -r -p "Local mount directory [/mnt]: " mount_dir; then
+									echo ""
+									_info "Mount cancelled."
+									mount_dir=""
+								else
+									mount_dir="${mount_dir:-/mnt}"
 								fi
-								_info "Mounting $target:$sel_share on $mount_dir..."
-								if sudo mount -t nfs -o nolock "$target:$sel_share" "$mount_dir" 2>/dev/null || sudo mount -t nfs -o nolock,vers=3 "$target:$sel_share" "$mount_dir"; then
-									_ok "Mounted successfully on $mount_dir!"
-									echo ""
-									_info "Listing contents of $mount_dir:"
-									ls -la --color=auto "$mount_dir" 2>/dev/null || ls -la "$mount_dir"
-									echo ""
-									read -r -p "Open an interactive shell in $mount_dir? [Y/n]: " shell_choice
-									if [[ ! "$shell_choice" =~ ^[Nn] ]]; then
-										_info "Entering shell in $mount_dir (type 'exit' to return)..."
-										(cd "$mount_dir" && bash -i)
+								if [[ -n "$mount_dir" ]]; then
+									if [[ ! -d "$mount_dir" ]]; then
+										_info "Directory '$mount_dir' does not exist. Creating with sudo..."
+										sudo mkdir -p "$mount_dir"
 									fi
-									echo ""
-									read -r -p "Do you want to unmount $mount_dir now? [y/N]: " umount_choice
-									if [[ "$umount_choice" =~ ^[Yy] ]]; then
-										if sudo umount "$mount_dir"; then
-											_ok "Unmounted $mount_dir."
+									_info "Mounting $target:$sel_share on $mount_dir..."
+									if sudo mount -t nfs -o nolock "$target:$sel_share" "$mount_dir" 2>/dev/null || sudo mount -t nfs -o nolock,vers=3 "$target:$sel_share" "$mount_dir"; then
+										_ok "Mounted successfully on $mount_dir!"
+										echo ""
+										_info "Listing contents of $mount_dir:"
+										ls -la --color=auto "$mount_dir" 2>/dev/null || ls -la "$mount_dir"
+										echo ""
+										if ! read -r -p "Open an interactive shell in $mount_dir? [Y/n]: " shell_choice; then
+											echo ""
+											shell_choice="n"
+										fi
+										if [[ ! "$shell_choice" =~ ^[Nn] ]]; then
+											_info "Entering shell in $mount_dir (type 'exit' to return)..."
+											(cd "$mount_dir" && bash -i)
+										fi
+										echo ""
+										read -r -p "Do you want to unmount $mount_dir now? [y/N]: " umount_choice || umount_choice="n"
+										if [[ "$umount_choice" =~ ^[Yy] ]]; then
+											if sudo umount "$mount_dir"; then
+												_ok "Unmounted $mount_dir."
+											else
+												_err "Failed to unmount $mount_dir (files may be in use)."
+											fi
 										else
-											_err "Failed to unmount $mount_dir (files may be in use)."
+											_info "Left mounted at $mount_dir."
 										fi
 									else
-										_info "Left mounted at $mount_dir."
+										_err "Failed to mount $target:$sel_share on $mount_dir."
+										_info "Manual command: sudo mount -t nfs -o nolock $target:$sel_share $mount_dir"
 									fi
-								else
-									_err "Failed to mount $target:$sel_share on $mount_dir."
-									_info "Manual command: sudo mount -t nfs -o nolock $target:$sel_share $mount_dir"
 								fi
 							else
 								_info "Mount skipped. Manual command:"
@@ -1448,16 +1589,16 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )); then
 			ldap)
 				# Note: deliberately not using exec because follow-up module hints follow below.
 				_ok "Querying the domain controller via NetExec LDAP (--users)..."
-				timeout "${nxc_timeout}s" nxc ldap "$target" -u "$s_user" -p "$s_pass" --users
+				timeout "${nxc_timeout}s" "$NXC_BIN" ldap "$target" -u "$s_user" -p "$s_pass" --users
 				echo ""
-				_info "Useful LDAP modules in nxc:"
-				_info "  nxc ldap $target -u \"$s_user\" -p \"$s_pass\" --groups"
-				_info "  nxc ldap $target -u \"$s_user\" -p \"$s_pass\" --active-users"
-				_info "  nxc ldap $target -u \"$s_user\" -p \"$s_pass\" -M laps"
+				_info "Useful LDAP modules in $NXC_NAME:"
+				_info "  $NXC_NAME ldap $target -u \"$s_user\" -p \"$s_pass\" --groups"
+				_info "  $NXC_NAME ldap $target -u \"$s_user\" -p \"$s_pass\" --active-users"
+				_info "  $NXC_NAME ldap $target -u \"$s_user\" -p \"$s_pass\" -M laps"
 				;;
 			*)
 				_warn "No predefined interactive client for protocol: $s_proto"
-				_info "You can use nxc: nxc $s_proto $target -u \"$s_user\" -p \"$s_pass\""
+				_info "You can use $NXC_NAME: $NXC_NAME $s_proto $target -u \"$s_user\" -p \"$s_pass\""
 				;;
 			esac
 		else

@@ -9,8 +9,8 @@ Nmap.
 1. Runs a quick Nmap TCP scan limited to the ports of the protocols you
    asked for, so nxc is never called against a closed port.
 2. Splits open protocols into two execution phases and runs checks with either
-   the credentials you supplied, or a blind-test set
-   (`anonymous`/`guest`/empty):
+   the credentials you supplied, or protocol-specific blind-test sets
+   (deduplicated per protocol):
    - **Phase 1 — Independent services (parallel per protocol):** `nfs`, `ftp`,
      `vnc`, `ssh` run concurrently (up to 4 workers, one per protocol) with
      per-protocol SQLite isolation and deterministic output collection.
@@ -20,9 +20,9 @@ Nmap.
    - **SSH / WinRM / RDP / NFS / WMI** don't have a concept of an "anonymous"
      login, so in blind mode they only get a single availability probe instead
      of a full guessing list.
-   - **MSSQL** additionally gets common SQL-auth defaults (`sa:sa`,
-     `sa:<empty>`, `sa:Password123`, `sa:admin`) - SQL Server auth rarely has
-     an account-lockout policy, unlike Active Directory.
+   - **MSSQL** checks common SQL-auth defaults first (`sa:sa`, `sa:<empty>`,
+     `sa:Password123`, `sa:admin`, plus `guest:<empty>`) - SQL Server auth
+     rarely has an account-lockout policy, unlike Active Directory.
 3. Classifies every result (confirmed success / possible success / rejected
    / connection failed / timeout) and prints a colored summary table.
 4. If anything looks promising, offers to launch the right interactive
@@ -32,13 +32,17 @@ Nmap.
 
 ## Safety features
 
-- **Hard attempt limit** (`--max-attempts`, default 15) - the script asks
-  for confirmation before exceeding it, and then truly stops at the limit
-  instead of just warning and continuing.
+- **Hard attempt limit** (`--max-attempts`, default 15) - the script allocates
+  attempts fairly in round-robin passes so every active protocol gets at least
+  one check before others get extras, asks for confirmation before exceeding
+  the limit (or aborts explicitly on non-TTY stdin unless `-y` is given), and
+  truly stops at the limit.
 - **Random delay between attempts** (`--delay-min`/`--delay-max`) to avoid
   looking like a scripted flood.
-- **Per-call timeout** (`--timeout`, default 45s) so one hanging connection
-  (slow HTB VPN, firewalled port) can't freeze the whole run.
+- **Per-call and Nmap timeouts** (`--timeout`, default 45s; `--nmap-timeout`,
+  default 30s) so one hanging connection (slow HTB VPN, firewalled port) can't
+  freeze the whole run, and Nmap host timeouts fail explicitly instead of
+  reporting no open ports.
 - **Passwords are shown in plain text by default** (you typed them, you
   know them) - pass `--mask` before sharing a log file with anyone else or
   uploading it anywhere outside your own disk.
@@ -54,9 +58,9 @@ Nmap.
 
 ## Requirements
 
-See [TOOLS.md](TOOLS.md). Short version: `nmap` and `nxc` are required,
-everything else (smbclient, lftp, xfreerdp, etc.) is optional and only
-needed for the interactive-launch feature.
+See [TOOLS.md](TOOLS.md). Short version: `nmap` and `nxc` (or `netexec`) are
+required, everything else (smbclient, lftp, xfreerdp, etc.) is optional and
+only needed for the interactive-launch feature.
 
 ## Installation
 
