@@ -1500,6 +1500,8 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )) && [[ -t 0 ]]; then
 				;;
 			nfs)
 				# Note: deliberately not using exec because mount instructions follow below.
+				nfs_opts_v3="vers=3,nolock,soft,timeo=30,retrans=2,rsize=1024,wsize=1024"
+				nfs_opts_v4="nolock,soft,timeo=30,retrans=2,rsize=1024,wsize=1024"
 				if command -v showmount >/dev/null 2>&1; then
 					_ok "Fetching the NFS share list (showmount -e $target)..."
 					nfs_out=$(showmount -e "$target" 2>&1)
@@ -1535,16 +1537,56 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )) && [[ -t 0 ]]; then
 									mount_dir="${mount_dir:-/mnt}"
 								fi
 								if [[ -n "$mount_dir" ]]; then
+									if [[ "$mount_dir" != /* ]]; then
+										if [[ "$mount_dir" == "." ]]; then
+											mount_dir="$PWD"
+										else
+											mount_dir="${PWD%/}/${mount_dir#./}"
+										fi
+									fi
+									while [[ "$mount_dir" != "/" && "$mount_dir" == */ ]]; do
+										mount_dir="${mount_dir%/}"
+									done
+									if [[ "$mount_dir" == "/" ]]; then
+										_err "Refusing to mount on '/'."
+										mount_dir=""
+									elif MOUNT_DIR="$mount_dir" awk '
+										BEGIN {
+											m = ENVIRON["MOUNT_DIR"]
+											gsub(/\\/, "\\134", m)
+											gsub(/ /, "\\040", m)
+											gsub(/\t/, "\\011", m)
+											gsub(/\n/, "\\012", m)
+										}
+										$2 == m { found = 1; exit 0 }
+										END { exit !found }
+									' /proc/mounts; then
+										_warn "$mount_dir is already mounted."
+										read -r -p "Unmount $mount_dir before mounting? [y/N]: " remount_choice || remount_choice="n"
+										if [[ "$remount_choice" =~ ^[Yy] ]]; then
+											if sudo umount -- "$mount_dir" 2>/dev/null || sudo umount -f -l -- "$mount_dir"; then
+												_ok "Unmounted $mount_dir."
+											else
+												_err "Failed to unmount $mount_dir. Mount cancelled."
+												mount_dir=""
+											fi
+										else
+											_info "Mount cancelled."
+											mount_dir=""
+										fi
+									fi
+								fi
+								if [[ -n "$mount_dir" ]]; then
 									if [[ ! -d "$mount_dir" ]]; then
 										_info "Directory '$mount_dir' does not exist. Creating with sudo..."
-										sudo mkdir -p "$mount_dir"
+										sudo mkdir -p -- "$mount_dir"
 									fi
 									_info "Mounting $target:$sel_share on $mount_dir..."
-									if sudo mount -t nfs -o nolock "$target:$sel_share" "$mount_dir" 2>/dev/null || sudo mount -t nfs -o nolock,vers=3 "$target:$sel_share" "$mount_dir"; then
+									if sudo mount -t nfs -o "$nfs_opts_v3" "$target:$sel_share" "$mount_dir" 2>/dev/null || sudo mount -t nfs -o "$nfs_opts_v4" "$target:$sel_share" "$mount_dir"; then
 										_ok "Mounted successfully on $mount_dir!"
 										echo ""
 										_info "Listing contents of $mount_dir:"
-										ls -la --color=auto "$mount_dir" 2>/dev/null || ls -la "$mount_dir"
+										ls -la --color=auto -- "$mount_dir" 2>/dev/null || ls -la -- "$mount_dir"
 										echo ""
 										if ! read -r -p "Open an interactive shell in $mount_dir? [Y/n]: " shell_choice; then
 											echo ""
@@ -1552,12 +1594,12 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )) && [[ -t 0 ]]; then
 										fi
 										if [[ ! "$shell_choice" =~ ^[Nn] ]]; then
 											_info "Entering shell in $mount_dir (type 'exit' to return)..."
-											(cd "$mount_dir" && bash -i)
+											(cd -- "$mount_dir" && bash -i)
 										fi
 										echo ""
 										read -r -p "Do you want to unmount $mount_dir now? [y/N]: " umount_choice || umount_choice="n"
 										if [[ "$umount_choice" =~ ^[Yy] ]]; then
-											if sudo umount "$mount_dir"; then
+											if sudo umount -- "$mount_dir" 2>/dev/null || sudo umount -f -l -- "$mount_dir"; then
 												_ok "Unmounted $mount_dir."
 											else
 												_err "Failed to unmount $mount_dir (files may be in use)."
@@ -1567,18 +1609,18 @@ if (( ${#non_rejected_indices[@]} > 0 && no_launch == 0 )) && [[ -t 0 ]]; then
 										fi
 									else
 										_err "Failed to mount $target:$sel_share on $mount_dir."
-										_info "Manual command: sudo mount -t nfs -o nolock $target:$sel_share $mount_dir"
+										_info "Manual command: sudo mount -t nfs -o \"$nfs_opts_v3\" \"$target:$sel_share\" \"$mount_dir\""
 									fi
 								fi
 							else
 								_info "Mount skipped. Manual command:"
 								for sh in "${nfs_shares[@]}"; do
-									_info "  sudo mount -t nfs -o nolock $target:$sh /mnt"
+									_info "  sudo mount -t nfs -o \"$nfs_opts_v3\" \"$target:$sh\" \"/mnt\""
 								done
 							fi
 						else
 							_info "To mount a share:"
-							_info "  sudo mount -t nfs -o nolock $target:/SHARE_PATH /mnt"
+							_info "  sudo mount -t nfs -o \"$nfs_opts_v3\" \"$target:/SHARE_PATH\" \"/mnt\""
 						fi
 					fi
 				else
